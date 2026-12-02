@@ -334,6 +334,8 @@ def hook_with_problem(topic, chunks, learner_level='beginner', style='question')
         "Every fact, number, industry and example in the hook must appear in the sources. "
         "Do not add outside examples, even if they fit the topic. "
         "For 'surprising fact', the opening sentence must be a statement copied in meaning from the sources, not an opinion or advice. "
+        "The sources may be short slide bullets. Build the problem ONLY from facts and examples stated in them. "
+        "Do not add numbers, quantities, goals or business details that are not in the sources, and the learner must be able to answer using only what the sources say. "
         "Use only the sources, and set source_chunk_id to the chunk the problem needs most."
     )
     hook = invoke_structured(Hook, [('system', SAFETY_RULES), ('human', f"{wrap_source(chunks)}\n\n{task}")])
