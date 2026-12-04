@@ -1,1 +1,24 @@
+# Secrets: never commit these (the repo is public)
+.env
 .streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Notebook and editor leftovers
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+
+# Downloaded models and caches
+.cache/
+huggingface/
+
+# Files learners upload while testing locally
+uploads/
+*.faiss
