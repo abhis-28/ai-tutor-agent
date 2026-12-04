@@ -10,3 +10,5 @@ pillow
 pytesseract==0.3.13
 sentence-transformers==5.7.0
 faiss-cpu==1.16.0
+ddgs
+trafilatura
