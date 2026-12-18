@@ -7,7 +7,7 @@ Needs GROQ_API_KEY in a .env file next to this file (or type it in the sidebar).
 Flow: choose a source (upload or web) -> pick a topic -> hook -> objectives -> activation
       -> lesson -> practice rounds with hints -> mastery or needs_support.
 """
-import os, re, io, time, uuid, hashlib, string, tempfile
+import os, re, io, time, uuid, hashlib, string, tempfile, traceback
 from typing import List, Literal, Optional
 from typing_extensions import TypedDict
 
@@ -1035,6 +1035,8 @@ def advance(inp):
             status.update(label='Your turn', state='complete', expanded=False)
     except Exception as e:  # keep the checkpoint, let the learner retry
         ss.error, ss.pending = f"{type(e).__name__}: {e}", inp
+        ss.trace = traceback.format_exc()  # the full traceback shows which line failed
+        print(ss.trace, flush=True)  # and goes to the Streamlit Cloud logs
     ss.payload = payload
     st.rerun()
 
@@ -1180,6 +1182,7 @@ def lesson_view():
     ss = st.session_state
     if ss.get('error'):
         st.error(ss.error)
+        with st.expander('Technical details (send this if you ask for help)'): st.code(ss.get('trace', ''))
         if st.button('Retry'):
             snap = ss.graph.get_state(ss.cfg)
             waiting = any(t.interrupts for t in snap.tasks)  # an answer was being delivered: send it again
