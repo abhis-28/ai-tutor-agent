@@ -27,6 +27,7 @@ import fitz                                    # pymupdf, reads PDFs
 from docx import Document                      # python-docx, reads Word files
 from pptx import Presentation                  # python-pptx, reads PowerPoint files
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from lxml import etree                         # reads text stored in SmartArt diagram XML
 from sentence_transformers import SentenceTransformer
 
 # OCR is optional: without Tesseract, images and scanned pages cannot be read
@@ -206,20 +207,78 @@ def load_text(path, size=3000):
 def load_image(path):
     return [{'file': os.path.basename(path), 'page': 1, 'text': ocr_image(Image.open(path))}]
 
+def read_smartart(shape):
+    """Read text from the diagramData part linked to this SmartArt shape."""
+    parts = []
+    namespaces = {
+        'dgm': 'http://schemas.openxmlformats.org/drawingml/2006/diagram',
+        'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+        'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+    }
+
+    try:
+        # Each SmartArt graphicFrame identifies its own diagramData relationship
+        # through dgm:relIds. Looking at all slide relationships here would
+        # repeat every diagram's text for every SmartArt object on that slide.
+        shape_xml = etree.fromstring(shape._element.xml.encode('utf-8'))
+        for node in shape_xml.xpath('.//dgm:relIds', namespaces=namespaces):
+            rel_id = node.get('{%s}dm' % namespaces['r'])
+            if not rel_id:
+                continue
+
+            diagram_part = shape.part.related_part(rel_id)
+            diagram_root = etree.fromstring(diagram_part.blob)
+            texts = [
+                item.text.strip()
+                for item in diagram_root.xpath('.//a:t', namespaces=namespaces)
+                if item.text and item.text.strip()
+            ]
+            if texts:
+                parts.append(' '.join(texts))
+    except Exception:
+        # A malformed or unsupported diagram should not prevent other slide
+        # content from being extracted.
+        pass
+
+    return parts
+
+
 def read_shape(shape):
     parts = []
+
+    # Groups contain other shapes, so recurse into each child.
     if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-        for inner in shape.shapes: parts += read_shape(inner)
-    elif shape.has_text_frame:
-        parts.append(shape.text_frame.text)
-    elif getattr(shape, 'has_table', False) and shape.has_table:
-        for row in shape.table.rows: parts.append(' | '.join(cell.text for cell in row.cells))
-    elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE and HAS_OCR:
+        for inner in shape.shapes:
+            parts += read_shape(inner)
+        return parts
+
+    # SmartArt text lives in a separate diagramData XML part, not in
+    # shape.text_frame. Check relationships directly rather than relying on
+    # shape.shape_type, which is not a reliable SmartArt identifier.
+    parts += read_smartart(shape)
+
+    # Ordinary text boxes and titles.
+    if getattr(shape, 'has_text_frame', False):
+        text = shape.text_frame.text
+        if text and text.strip():
+            parts.append(text)
+
+    # Tables.
+    if getattr(shape, 'has_table', False) and shape.has_table:
+        for row in shape.table.rows:
+            row_text = ' | '.join(cell.text for cell in row.cells)
+            if row_text.strip():
+                parts.append(row_text)
+
+    # Pictures and screenshots (when optional OCR dependencies are available).
+    if shape.shape_type == MSO_SHAPE_TYPE.PICTURE and HAS_OCR:
         try:
             text = ocr_image(Image.open(io.BytesIO(shape.image.blob)))
-            if len(text.split()) >= 3: parts.append(text)  # ignore logos and icons
+            if len(text.split()) >= 3:  # ignore logos and icons
+                parts.append(text)
         except Exception:
             pass
+
     return parts
 
 def load_pptx(path):
