@@ -849,6 +849,10 @@ class SupportAdvice(BaseModel):
     prerequisite: str = Field(description="One topic or term that the sources themselves name and that the learner should study first, at most 8 words")
     source_chunk_ids: List[str] = Field(description="ids of the source chunks the advice uses")
 
+def fallback_advice(weak):  # plain code, used when the call fails or is not grounded (same as the notebook)
+    first = weak[0] if weak else 'the lesson'
+    return {'summary': 'Review the lesson sources on these concepts before trying again.', 'prerequisite': f"Review the sources on {first}"}
+
 def support_advice(topic, weak, wrong, chunks):
     cited = [c for c in chunks if c['id'] in {w['source_chunk_id'] for w in wrong}] or chunks
     task = (
@@ -861,11 +865,11 @@ def support_advice(topic, weak, wrong, chunks):
     try:
         r = ask(SupportAdvice, cited, task)
     except Exception:  # a failed call must never stop the lesson from ending
-        return {'summary': 'Review the lesson sources on these concepts before trying again.',
-                'prerequisite': f"Review the sources on {weak[0] if weak else 'the lesson'}"}
-    if not r.prerequisite.strip() or not r.summary.strip():
-        return {'summary': 'Review the lesson sources on these concepts before trying again.',
-                'prerequisite': f"Review the sources on {weak[0] if weak else 'the lesson'}"}
+        return fallback_advice(weak)
+    valid = {c['id'] for c in chunks}  # ids that really exist
+    ids = [i for i in r.source_chunk_ids if i in valid]  # drop invented ids
+    if not ids or not r.prerequisite.strip() or not r.summary.strip():  # nothing grounded or empty
+        return fallback_advice(weak)
     return {'summary': r.summary.strip(), 'prerequisite': r.prerequisite.strip()}
 
 # ----------------------------------------------------------------------------
@@ -1158,15 +1162,17 @@ def question_view(p, vals):
         c1, c2 = st.columns(2)
         send = c1.form_submit_button('Submit answer', type='primary')
         hint = c2.form_submit_button('💡 Hint')
-    if send: advance(Command(resume=reply))
+    if send and p['type'] == 'mcq' and not reply:
+        st.warning('Pick an option first, or press Hint.')
+    elif send: advance(Command(resume=reply))
     elif hint: advance(Command(resume='hint'))
 
 def finish_view(vals):
     if vals['status'] == 'needs_support':
         st.warning(vals['feedback'])
     else:  # the final test is a stub in the notebook, so passing practice ends the lesson
-        st.success('🎉 You reached mastery of this topic.')
-        st.caption('The final summative test is not built yet in the notebook, so the lesson ends here.')
+        st.success('🎉 You passed the practice rounds for this topic.')
+        st.caption('The final summative test is not built yet (Step 10), so the lesson ends here.')
     st.write('Scores per round:', ', '.join(f"{s:.0%}" for s in vals['scores']) or 'none')
     if st.button('Start a new lesson', type='primary'): reset_all(); st.rerun()
 
@@ -1174,7 +1180,10 @@ def lesson_view():
     ss = st.session_state
     if ss.get('error'):
         st.error(ss.error)
-        if st.button('Retry'): advance(ss.pending)
+        if st.button('Retry'):
+            snap = ss.graph.get_state(ss.cfg)
+            waiting = any(t.interrupts for t in snap.tasks)  # an answer was being delivered: send it again
+            advance(ss.pending if (waiting or not snap.values) else None)  # otherwise continue from the checkpoint
         return
     snap = ss.graph.get_state(ss.cfg)
     vals, last = snap.values, snap.values['last_tool']
@@ -1198,9 +1207,13 @@ def lesson_view():
         st.markdown(f"🧠 **{vals['activation_question']}**")
         reply = st.text_area('Your answer')
         if st.button('Continue', type='primary'):
+            usage = R()['usage']
+            c0, t0 = usage.calls, usage.tokens  # totals before the call
             with st.spinner('Judging your level...'):
                 level = judge_level(vals['topic'], vals['content_chunks'], vals['activation_question'], reply)
-            ss.graph.update_state(ss.cfg, {'learner_reply': reply, 'learner_level': level}, as_node='activate_prior_knowledge')
+            ss.graph.update_state(ss.cfg, {'learner_reply': reply, 'learner_level': level,
+                                           'llm_calls': vals['llm_calls'] + usage.calls - c0,
+                                           'tokens_used': vals['tokens_used'] + usage.tokens - t0}, as_node='activate_prior_knowledge')
             advance(None)
     elif not snap.next:
         finish_view(vals)
