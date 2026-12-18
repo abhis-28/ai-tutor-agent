@@ -1030,7 +1030,8 @@ def advance(inp):
         with st.status('The tutor is working...', expanded=True) as status:
             for step in ss.graph.stream(inp, ss.cfg, stream_mode='updates'):
                 for node, update in step.items():
-                    if node == '__interrupt__': payload = update[0].value  # a practice question
+                    if node == '__interrupt__':  # the graph paused
+                        if update: payload = update[0].value  # a practice question; an empty update is a pause after a node (hook, activation)
                     else: st.write(f"{EMOJI.get(node, '⏸️')} {node} finished")
             status.update(label='Your turn', state='complete', expanded=False)
     except Exception as e:  # keep the checkpoint, let the learner retry
