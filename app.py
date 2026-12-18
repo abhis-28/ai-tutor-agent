@@ -1,6 +1,7 @@
 """
 AI Tutor Agent (Streamlit app)
-Gagne's Nine Events + Merrill's Principles, ported from the AI_Tutor_Agent notebook.
+Implements the notebook workflow through Step 9: grounded teaching, practice, grading, feedback and mastery loop.
+Gagne's Nine Events + Merrill's Principles.
 
 Run locally:   streamlit run app.py
 API key:       set GROQ_API_KEY in .streamlit/secrets.toml (local) or in the
@@ -8,7 +9,7 @@ API key:       set GROQ_API_KEY in .streamlit/secrets.toml (local) or in the
 """
 
 # ---------------------------------------------------------------- imports
-import os, re, io, copy, time, string, hashlib, tempfile
+import os, re, io, copy, time, string, hashlib, tempfile, sqlite3, pickle, json
 from typing import Optional, List, Literal
 from typing_extensions import TypedDict
 
@@ -27,6 +28,7 @@ from lxml import etree
 from ddgs import DDGS                          # DuckDuckGo search
 from pydantic import BaseModel, Field
 from langchain_groq import ChatGroq
+from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import END                # marker the router returns when a lesson is over
 from sentence_transformers import SentenceTransformer
 
@@ -65,6 +67,8 @@ class State(TypedDict):
     hints_used: int            # hints asked for in the current round
     feedback: str              # written feedback after grading
     wrong_answers: list        # wrong answers of the latest round
+    llm_calls: int             # actual uncached Groq calls made in this lesson
+    tokens_used: int           # tokens reported by Groq when available
 
 
 def make_state(**changes) -> State:
@@ -77,6 +81,7 @@ def make_state(**changes) -> State:
         'scores': [], 'attempts': 0, 'max_attempts': 3, 'mastery_threshold': 0.8,
         'summative_score': None, 'summative_retakes': 0, 'step_count': 0,
         'status': 'in_progress', 'answers': [], 'hints_used': 0, 'feedback': '', 'wrong_answers': [],
+        'llm_calls': 0, 'tokens_used': 0,
     }
     state.update(changes)
     return state
@@ -347,18 +352,80 @@ def wrap_source(chunks):
     return '\n'.join(blocks)
 
 
-def invoke_structured(schema, messages, model=None, tries=3):
-    first = model or llm_20b
-    last_error = None
-    for attempt in range(1, tries + 1):
-        current = first if attempt == 1 else llm_big  # later attempts use the larger model
-        structured = current.with_structured_output(schema, method='json_schema')
-        try:
-            return structured.invoke(messages)
-        except Exception as e:
-            last_error = e
-            time.sleep(2 * attempt)  # wait longer each time, so a rate limit can clear
-    raise last_error
+# ---- Token-safe LLM gateway (Step 9g): persistent SQLite cache + usage accounting
+CACHE_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tutor_llm_cache.sqlite3")
+
+
+def _cache_connection():
+    conn = sqlite3.connect(CACHE_DB, timeout=20)
+    conn.execute("CREATE TABLE IF NOT EXISTS llm_cache (cache_key TEXT PRIMARY KEY, payload BLOB NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    return conn
+
+
+def _cache_key(schema, messages, model_name):
+    schema_obj = schema.model_json_schema() if hasattr(schema, "model_json_schema") else str(schema)
+    raw = json.dumps({"version": 1, "schema": schema_obj, "messages": repr(messages), "model": model_name}, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class _UsageCapture(BaseCallbackHandler):
+    def __init__(self):
+        self.calls = 0
+        self.tokens = 0
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        self.calls += 1
+    def on_llm_end(self, response, **kwargs):
+        for generation_list in getattr(response, "generations", []) or []:
+            for generation in generation_list:
+                msg = getattr(generation, "message", None)
+                meta = getattr(msg, "usage_metadata", None) or {}
+                self.tokens += int(meta.get("total_tokens", 0) or 0)
+                if not meta:
+                    usage = getattr(msg, "response_metadata", {}) or {}
+                    usage = usage.get("token_usage", {}) if isinstance(usage, dict) else {}
+                    self.tokens += int(usage.get("total_tokens", 0) or 0)
+
+
+def invoke_structured(schema, messages, model=None, tries=1):
+    """One Groq attempt at most; cache successful structured results across app restarts."""
+    selected = model or llm_20b
+    model_name = getattr(selected, "model_name", None) or getattr(selected, "model", None) or selected.__class__.__name__
+    key = _cache_key(schema, messages, str(model_name))
+    try:
+        with _cache_connection() as conn:
+            row = conn.execute("SELECT payload FROM llm_cache WHERE cache_key=?", (key,)).fetchone()
+        if row:
+            return pickle.loads(row[0])
+    except Exception as cache_error:
+        # Cache failure must never prevent a lesson from running.
+        st.warning(f"LLM cache unavailable; continuing without cache ({type(cache_error).__name__}).")
+
+    capture = _UsageCapture()
+    structured = selected.with_structured_output(schema, method='json_schema')
+    try:
+        result = structured.invoke(messages, config={"callbacks": [capture]})
+    except Exception as exc:
+        # Do not retry quota/daily-limit errors or silently switch to the larger model.
+        msg = str(exc).lower()
+        quota_words = ("daily", "per day", "tokens per day", "requests per day", "quota", "insufficient_quota", "billing")
+        if any(word in msg for word in quota_words):
+            raise RuntimeError("Groq quota/rate allowance appears exhausted. The app stopped without retrying. Wait for the quota reset or reduce usage.") from exc
+        raise
+    finally:
+        # Record attempts, including failed calls, without counting cache hits.
+        if capture.calls:
+            try:
+                if 's' in st.session_state and st.session_state.get('s') is not None:
+                    st.session_state.s['llm_calls'] += capture.calls
+                    st.session_state.s['tokens_used'] += capture.tokens
+            except Exception:
+                pass
+    try:
+        with _cache_connection() as conn:
+            conn.execute("INSERT OR REPLACE INTO llm_cache(cache_key, payload) VALUES (?, ?)", (key, sqlite3.Binary(pickle.dumps(result))))
+    except Exception as cache_error:
+        st.warning(f"Could not save the LLM result cache ({type(cache_error).__name__}).")
+    return result
 
 
 # ================================================================ STEP 12b: web source for a typed topic
@@ -626,7 +693,7 @@ def make_question_id(text):
     return 'q_' + hashlib.md5(clean.encode()).hexdigest()[:8]
 
 
-def generate_questions(topic, chunks, objectives, asked_text, level='beginner', weak_concepts=None, used_question_ids=None, tries=3):
+def generate_questions(topic, chunks, objectives, asked_text, level='beginner', weak_concepts=None, used_question_ids=None, tries=1):
     used = set(used_question_ids or [])
     avoid = [asked_text[i] for i in used if i in asked_text]
     avoid_line = ("These questions were already asked, so test DIFFERENT facts from the sources, not the same fact reworded: " + ' | '.join(avoid) + ". ") if avoid else ""
@@ -713,7 +780,7 @@ def validate_questions(questions, chunks):  # the 120b model checks each answer 
     return kept, dropped
 
 
-def make_valid_questions(topic, chunks, objectives, asked_text, level='beginner', weak_concepts=None, used_question_ids=None, max_batches=3):
+def make_valid_questions(topic, chunks, objectives, asked_text, level='beginner', weak_concepts=None, used_question_ids=None, max_batches=1):
     """generate -> validate -> regenerate until the round has 5 valid questions (2 easy, 2 medium, 1 hard)."""
     seen = list(used_question_ids or [])
     kept = []
@@ -1360,6 +1427,8 @@ with st.sidebar:
         st.write(f"Practice rounds: {s['attempts']} of {s['max_attempts']}")
         if s['scores']:
             st.write("Scores: " + ", ".join(f"{x:.0%}" for x in s['scores']))
+        st.caption(f"Groq calls: {s.get('llm_calls', 0)} | reported tokens: {s.get('tokens_used', 0):,}")
+        st.caption("Successful LLM outputs are cached locally in tutor_llm_cache.sqlite3.")
     if st.button("Start over"):
         reset_all()
 

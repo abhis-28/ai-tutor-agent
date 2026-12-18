@@ -1,5 +1,7 @@
-# Secrets: never commit these (the repo is public)
+# Secrets
 .env
+.env.*
+!.env.example
 .streamlit/secrets.toml
 
 # Python
@@ -9,16 +11,20 @@ __pycache__/
 venv/
 env/
 
-# Notebook and editor leftovers
-.ipynb_checkpoints/
+# Local databases, caches and learner data
+*.sqlite
+*.sqlite3
+*.db
+tutor_llm_cache.sqlite3
+*.pkl
+*.pickle
+uploads/
+data/
+chroma/
+faiss_index/
+
+# OS / editor
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
-.DS_Store
-
-# Downloaded models and caches
-.cache/
-huggingface/
-
-# Files learners upload while testing locally
-uploads/
-*.faiss
