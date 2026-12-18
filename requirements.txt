@@ -12,3 +12,4 @@ sentence-transformers==5.7.0
 faiss-cpu==1.16.0
 ddgs
 trafilatura
+python-dotenv
