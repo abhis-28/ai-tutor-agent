@@ -5,9 +5,10 @@ Run:  streamlit run app.py
 Needs GROQ_API_KEY in a .env file next to this file (or type it in the sidebar).
 
 Flow: choose a source (upload or web) -> pick a topic -> hook -> objectives -> activation
-      -> lesson -> practice rounds with hints -> mastery or needs_support.
+      -> lesson -> practice rounds with hints -> final test -> transfer task -> saved progress (or needs_support).
 """
-import os, re, io, time, uuid, hashlib, string, tempfile, traceback
+import os, re, io, json, time, uuid, hashlib, string, tempfile, traceback
+from datetime import date, timedelta, datetime
 from typing import List, Literal, Optional
 from typing_extensions import TypedDict
 
@@ -15,7 +16,7 @@ import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from groq import RateLimitError
+from groq import RateLimitError, BadRequestError
 from langchain_groq import ChatGroq
 from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.graph import StateGraph, START, END
@@ -141,6 +142,7 @@ FIXED_NEXT = {  # tools that always lead to the same next tool
     'demonstrate': 'generate_questions', 'generate_questions': 'practice_round',
     'practice_round': 'grade_and_feedback', 'transfer_task': 'schedule_revision',
     'schedule_revision': 'save_progress',
+    'revision_quiz': 'retrieve_content',  # after the review quiz the normal lesson starts (the step cap still wins inside route_next)
 }
 
 def after_grading(state: State) -> str:
@@ -427,7 +429,7 @@ def wrap_source(chunks):
 
 def invoke_structured(schema, messages, model=None, tries=3):
     first, last_error = model or R()['small'], None
-    for _ in range(tries):
+    for attempt in range(1, tries + 1):  # at most `tries` attempts
         structured = first.with_structured_output(schema, method='json_schema')  # Groq checks the schema
         try:
             return structured.invoke(messages)
@@ -435,7 +437,9 @@ def invoke_structured(schema, messages, model=None, tries=3):
             if 'per day' in str(e):  # a daily limit cannot clear in seconds
                 raise RuntimeError(f"Groq daily limit reached for {first.model_name}. Wait for the reset or upgrade the plan.") from e
             last_error = e
-            time.sleep(30)  # a per-minute limit needs a real wait
+            if attempt == tries:  # the last attempt failed too: waiting again would help nobody
+                raise RuntimeError(f"Groq per-minute limit on {first.model_name} is still active after {tries} tries. Wait about a minute and try again. Details: {e}") from e  # a clear message instead of the raw 429, and no useless wait
+            time.sleep(30)  # a per-minute limit needs a real wait, on the same model
         except Exception as e:  # a bad or unparsable answer: later attempts use the larger model
             last_error, first = e, R()['big']
             time.sleep(2)
@@ -506,13 +510,16 @@ def clean_objective(text):
     return re.sub(r'^(you will be able to\s+)+', '', text.strip(), flags=re.I)  # our sentence already says it
 
 def state_objective(topic, chunks, problem):
+    hooked = bool(str(problem).strip())  # True when the learner saw a hook (quick mode for returning learners has none)
+    topic_line = f"Topic: {topic}\n" + (f"Hook problem shown to the learner: {problem}\n" if hooked else '')  # the hook only when there was one
+    goal = "Each objective must be testable with one question and must help solve the hook problem. " if hooked else "Each objective must be testable with one question. "
     task = (
-        f"Topic: {topic}\nHook problem shown to the learner: {problem}\n"
+        f"{topic_line}"
         "Write 1 to 3 objectives that complete the sentence 'You will be able to...'. "
         "Start each with a measurable verb. Never use understand, know, learn or appreciate. "
         "Use ONLY these verbs: identify, list, describe, explain. "
         "Use apply, choose or compare ONLY if the sources contain a worked example, steps or a rule for doing it. "
-        "Each objective must be testable with one question and must help solve the hook problem. "
+        f"{goal}"
         "Each objective must be answerable using only the text in the sources. "
         "If the topic has several parts, write each objective about ONE part. Never compare two parts unless the sources themselves compare them. "
         "Every fact must appear in the sources. Set source_chunk_ids to the chunks you used."
@@ -911,7 +918,8 @@ def support_advice(topic, weak, wrong, chunks):
 # ----------------------------------------------------------------------------
 EMOJI = {'retrieve_content': '🔎', 'hook_with_problem': '🎣', 'state_objective': '🎯', 'activate_prior_knowledge': '🧠',
          'demonstrate': '📘', 'generate_questions': '❓', 'practice_round': '✍️', 'grade_and_feedback': '📝',
-         'needs_support': '🆘', 'summative_test': '🏁', 'save_progress': '💾'}
+         'needs_support': '🆘', 'summative_test': '🏁', 'summative_exam': '🧪', 'transfer_task': '🎯',
+         'schedule_revision': '📅', 'save_progress': '💾', 'revision_quiz': '🔁'}
 
 def retrieve_node(state):
     if state['chunk_ids']:  # the topic came from the menu, so use its own chunks
@@ -931,7 +939,12 @@ def objective_node(state):
 
 def activation_node(state):
     a = ask_activation(state['topic'], state['content_chunks'])
-    return {'activation_question': a['question'], 'last_tool': 'activate_prior_knowledge', 'step_count': state['step_count'] + 1}
+    question = a['question']  # the real-life question for the learner
+    if state['learner_name']:  # recall only for a named learner, because learners without a name all share one file
+        r = recall_last_lesson(state['learner_name'])  # 0 calls: reads the progress file
+        if r['problem']: print(f"⚠️ no recall this time: {r['problem']}", flush=True)  # say it openly, the lesson goes on
+        if r['found']: question = f"{r['message']}\n\n{question}"  # the recall comes first, then the usual question
+    return {'activation_question': question, 'last_tool': 'activate_prior_knowledge', 'step_count': state['step_count'] + 1}
 
 def demonstrate_node(state):
     d = demonstrate(state['topic'], state['content_chunks'], state['objective'], state['learner_level'],
@@ -1006,15 +1019,390 @@ def needs_support_node(state):
     text = f"You have not reached mastery yet. Weak concepts: {', '.join(weak) or 'none recorded'}. {advice['summary']} Study this first: {advice['prerequisite']}."
     return {'status': 'needs_support', 'feedback': text, 'last_tool': 'needs_support', 'step_count': state['step_count'] + 1}
 
-def summative_stub_node(state):  # the final test is not built in the notebook yet, so the lesson stops here
-    return {'last_tool': 'summative_test', 'step_count': state['step_count'] + 1}
+def finish_round(kept, min_round):  # decide what the round is once all batches are used up (same as the notebook)
+    if len(kept) < min_round:  # too few new valid questions
+        raise ValueError(f"Only {len(kept)} new valid questions, at least {min_round} needed")  # the caller handles it
+    if len(kept) < 5: print(f"⚠️ smaller round: {len(kept)} questions", flush=True)  # goes to the Cloud logs
+    return sorted(kept, key=lambda q: ORDER[q['difficulty']])  # easy first, hard last
 
-def save_node(state):  # stub in the notebook too: nothing is written to disk yet
+# ---- Step 10: the final test, the transfer task, review dates and saved progress (copied from the notebook) ----
+def next_retakes(state):  # plain code (0 calls): a retake is used once an earlier final test already has a score
+    return state['summative_retakes'] + (1 if state['summative_score'] is not None else 0)  # the first attempt uses no retake
+
+def summative_questions_node(state):  # writes the final test: up to 2 small batches that are merged
+    seen = list(state['used_question_ids'])  # ids to avoid: every practice question, then every question written here
+    kept = []  # validated questions collected so far
+    for batch in (1, 2):  # at most 2 batches, so the loop always ends
+        if len(kept) == 5: break  # the test is already full
+        try:
+            qs = generate_questions(state['topic'], state['content_chunks'], state['objective'], state['learner_level'], None, seen, tries=1, allow_partial=True)  # 20b writes, a partial batch is fine
+            seen += [q['id'] for q in qs]  # even a dropped question must not come back
+            good, dropped = validate_questions(qs, state['content_chunks'])  # the 120b judge checks each answer key
+        except (ValueError, BadRequestError) as e:  # unusable batch or a Groq format error: keep what we have and go on
+            print(f"⚠️ final test batch {batch} gave nothing usable: {type(e).__name__}", flush=True)  # goes to the Cloud logs
+            continue
+        need = {k: DIFFICULTY_PLAN[k] - sum(q['difficulty'] == k for q in kept) for k in DIFFICULTY_PLAN}  # slots still empty
+        for q in good:  # keep only questions that fill an empty slot
+            if need[q['difficulty']] > 0:
+                kept.append(q)
+                need[q['difficulty']] -= 1
+    try:
+        qs = finish_round(kept, 4)  # sorted easy to hard; at least 4 questions, fewer raises ValueError
+    except ValueError as e:  # no fair test could be written
+        print(f"🛑 no valid final test: {e}", flush=True)
+        qs = []  # an empty test is handled by the graph
+    return {'questions': qs, 'answers': [], 'summative_score': None, 'summative_retakes': next_retakes(state),  # fresh test, old score cleared, retake counted
+            'last_tool': 'summative_questions', 'step_count': state['step_count'] + 1}
+
+EMPTY_TEST_MESSAGE = "The final test could not be written this time, so your progress was saved without it. Your practice result is kept."  # shown when no valid final test exists
+
+def with_empty_message(update):  # plain code (0 calls): adds the message when the writer returned no questions
+    if not update['questions']: update['feedback'] = EMPTY_TEST_MESSAGE  # the status stays in_progress, never mastered
+    return update
+
+def summative_test_node(state):  # the node the router calls 'summative_test': it writes the final test
+    return with_empty_message(summative_questions_node(state))
+
+def after_summative_questions(state):  # where to go after the final test was written (no LLM)
+    if state['step_count'] > MAX_STEPS: return 'save_progress'  # the safety cap wins, as everywhere else
+    if not state['questions']: return 'save_progress'  # no final test could be written: save the progress and say so
+    return 'summative_exam'  # a real test: ask and grade it
+
+def summative_exam_node(state):  # asks and grades the final test; the questions are already in state['questions']
+    qs = state['questions']  # the test questions
+    answers = []  # the learner's answers
+    for n, q in enumerate(qs, start=1):  # one question at a time
+        item = {'n': n, 'total': len(qs), 'id': q['id'], 'type': q['type'], 'question': q['question'], 'options': q['options'], 'hint': '', 'phase': 'summative'}  # never the answer key
+        reply = str(interrupt(item)).strip()  # the graph stops here; the word hint is NOT special in the final test
+        answers.append({'id': q['id'], 'answer': reply, 'hints': 0})  # keep the answer exactly as typed
+    graded, short_jobs = [], []  # [question, answer, verdict] rows, and the short answers still to judge
+    for q, a in zip(qs, answers):  # grade like a practice round
+        ok = grade_by_code(q, a['answer'])  # True or False for mcq and numeric, None for short
+        if ok is None:  # a short answer goes to the 120b grader
+            short_jobs.append((len(graded), q, a['answer']))
+            graded.append([q, a['answer'], 'wrong'])  # placeholder until the judge answers
+        else:
+            graded.append([q, a['answer'], 'correct' if ok else 'wrong'])
+    if short_jobs:  # one 120b call for all non-empty short answers (empty ones are wrong with no call)
+        results = grade_short([(q, a) for _, q, a in short_jobs], state['content_chunks'])
+        for (idx, _, _), r in zip(short_jobs, results): graded[idx][2] = r['verdict']
+    score = sum(POINTS[v] for _, _, v in graded) / len(qs)  # points out of the questions asked
+    wrong = [{'id': q['id'], 'question': q['question'], 'answer': answer_text(q, a), 'correct_answer': q['answer_key'], 'concept': q['concept'], 'verdict': v, 'source_chunk_id': q['source_chunk_id']} for q, a, v in graded if v != 'correct']  # same record as a practice round, so a retake can re-teach from it
+    weak = list(dict.fromkeys(w['concept'] for w in wrong))  # missed concepts, no repeats
+    passed = score >= state['mastery_threshold']  # 0.8 exactly passes
+    if passed: feedback = f"🎓 You passed the final test with {score:.0%}."  # plain code, no LLM call
+    elif state['summative_retakes'] < 1: feedback = f"You scored {score:.0%} on the final test. Missed concepts: {', '.join(weak)}. The lesson goes over them again, then you can retake the test once."  # a retake is left
+    else: feedback = f"You scored {score:.0%} on the final test. Missed concepts: {', '.join(weak)}."  # no retake left, needs_support adds the advice
+    return {'answers': answers, 'hints_used': 0, 'summative_score': score, 'weak_concepts': weak, 'wrong_answers': wrong,
+            'used_question_ids': state['used_question_ids'] + [q['id'] for q in qs],  # a retake never repeats these
+            'status': 'mastered' if passed else state['status'], 'feedback': feedback,
+            'last_tool': 'summative_test', 'step_count': state['step_count'] + 1}  # the router reads this as the end of the summative step
+
+class TransferTask(BaseModel):  # the exact shape the LLM must return
+    task: str = Field(description="A short task, at most 80 words, written directly to the learner as 'you': a NEW situation in the same setting the sources use, where you must apply the objective. Do not answer the task. Add no numbers, products or companies that the sources do not mention")
+    objective_used: str = Field(description="The one objective the task practises, copied exactly from the list of objectives")
+    source_chunk_ids: List[str] = Field(description="ids of the source chunks the task uses")
+
+def fallback_transfer(objectives):  # plain code, used only if the LLM call fails or its answer is not usable
+    obj = objectives[0] if objectives else 'the lesson'
+    return {'task': f"Apply what you learned: {obj} Pick one situation from the lesson sources and explain in 3 or 4 sentences how you would use it.", 'objective_used': obj, 'source_chunk_ids': [], 'used_llm': False}
+
+def invented_numbers(task, chunks):  # 0 calls: words with a digit in the task (such as 5gb) that appear nowhere in the sources
+    seen = set(re.sub(r'[^a-z0-9 ]', ' ', ' '.join(c['text'] for c in chunks).lower()).split())
+    words = re.sub(r'[^a-z0-9 ]', ' ', task.lower()).split()
+    return [w for w in words if any(ch.isdigit() for ch in w) and w not in seen]
+
+def make_transfer_task(topic, objectives, level, chunks):  # one 20b call, then plain-code checks (0 more calls)
+    task = (
+        f"Topic: {topic}\nObjectives: {'; '.join(objectives)}\nLearner level: {level}\n"
+        "Write ONE transfer task for a learner who has just passed the final test. "
+        "It must describe a NEW situation (not the example in the sources) in the same setting the sources use, and ask the learner to apply ONE of the objectives there. "
+        "Write it directly to the learner: use 'you' and never write 'the learner'. At most 80 words, plain text, no headings. "
+        "Do NOT answer the task and do NOT give hints. Use ONLY ideas from the sources; do not add numbers, products, companies or industries that the sources do not mention. "
+        "Set objective_used to the objective you practise, copied exactly, and set source_chunk_ids to the chunks you used."
+    )
+    try:
+        r = ask(TransferTask, chunks, task)  # safe, retried call (same messages as the notebook)
+    except Exception as e:  # a failed call must never stop a lesson from ending
+        print(f"⚠️ transfer task call failed ({type(e).__name__}), using the plain-code task instead", flush=True)
+        return fallback_transfer(objectives)
+    valid = {c['id'] for c in chunks}  # ids that really exist
+    ids = [i for i in r.source_chunk_ids if i in valid]  # drop invented ids
+    if not ids or r.objective_used not in objectives or not r.task.strip() or len(r.task.split()) > 100:  # not grounded, not one of our objectives, empty or far too long
+        print("⚠️ transfer task was not usable, using the plain-code task instead", flush=True)
+        return fallback_transfer(objectives)
+    bad = invented_numbers(r.task, chunks)  # numbers that the sources never mention
+    if bad:
+        print(f"⚠️ transfer task used numbers that are not in the sources: {bad}, using the plain-code task instead", flush=True)
+        return fallback_transfer(objectives)
+    return {'task': r.task.strip(), 'objective_used': r.objective_used, 'source_chunk_ids': ids, 'used_llm': True}
+
+def transfer_update(state, t):  # plain code (0 calls): the task goes into feedback after the pass message
+    text = f"{state['feedback']}\n\n🎯 Transfer task: {t['task']}".strip()
+    return {'feedback': text, 'last_tool': 'transfer_task', 'step_count': state['step_count'] + 1}  # status stays 'mastered'
+
+def transfer_task_node(state):
+    return transfer_update(state, make_transfer_task(state['topic'], state['objective'], state['learner_level'], state['content_chunks']))  # 1 call on the 20b, then plain code
+
+REVIEW_DAYS = [1, 3, 7]  # review after 1, 3 and 7 days, as the plan says
+
+def revision_schedule(start=None):  # the review dates, counted from `start` (today when none is given)
+    start = start or date.today()
+    return [{'after_days': d, 'due': (start + timedelta(days=d)).isoformat()} for d in REVIEW_DAYS]  # dates as text so a JSON file can hold them
+
+def schedule_revision_node(state):  # plain code (0 calls); the dates go into the progress file when the lesson is saved
+    return {'last_tool': 'schedule_revision', 'step_count': state['step_count'] + 1}
+
+PROGRESS_DIR = 'progress'  # a folder next to app.py; on Streamlit Cloud it is NOT durable (lost when the app restarts)
+
+def learner_file(name):  # the path of one learner's file
+    slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or 'learner'  # letters and digits only, 'learner' when there is no name
+    return os.path.join(PROGRESS_DIR, f"{slug}.json")
+
+def load_progress(name):  # reads the learner's file, None when there is none yet
+    path = learner_file(name)
+    if not os.path.exists(path): return None  # a new learner
+    with open(path, encoding='utf-8') as f: return json.load(f)
+
+def plain(o):  # json cannot write numpy numbers (retrieval scores may be numpy floats); anything else stays an error
+    if hasattr(o, 'item'): return o.item()
+    raise TypeError(f"cannot save a value of type {type(o).__name__}")
+
+def write_progress(state):  # adds this lesson to the learner's file; `state` is the FINAL State
+    data = load_progress(state['learner_name']) or {'learner': state['learner_name'], 'lessons': []}
+    concepts = sorted({q['concept'] for q in state['questions']})  # what the final test covered, to quiz again later
+    revision = [{**r, 'done': False, 'concepts': concepts} for r in revision_schedule()] if state['status'] == 'mastered' else []  # review dates only for a mastered lesson
+    data['lessons'].append({'saved_at': datetime.now().isoformat(timespec='seconds'), 'topic': state['topic'], 'status': state['status'], 'revision': revision, 'state': dict(state)})
+    path = learner_file(state['learner_name'])
+    os.makedirs(PROGRESS_DIR, exist_ok=True)
+    with open(path + '.tmp', 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=2, default=plain)  # write to a temporary file first
+    os.replace(path + '.tmp', path)  # then swap it in, so a crash cannot leave a half-written file
+    return path
+
+def save_node(state):  # the real save (replaces the stub); keeps the step-cap status fix
     update = {'last_tool': 'save_progress', 'step_count': state['step_count'] + 1}
     if state['step_count'] > MAX_STEPS and state['status'] == 'in_progress':  # the safety cap stopped the lesson
-        update['status'] = 'needs_support'
+        update['status'] = 'needs_support'  # never save a capped lesson as in_progress
         update['feedback'] = 'The lesson was stopped by the safety step limit.'
+    try:
+        path = write_progress({**state, **update})  # save the State as it will be after this node
+        print(f"💾 save_progress | {update.get('status', state['status'])} lesson saved to {path}", flush=True)
+    except (OSError, TypeError, ValueError) as e:  # a failed save must never stop a lesson from ending
+        print(f"⚠️ progress could not be saved ({type(e).__name__}: {e}); the lesson still ends", flush=True)
     return update
+
+# ---- Step 11: recall, review quiz, skip rule and quick mode (copied from the notebook) ----
+def read_progress_safe(name):  # like load_progress, but a damaged file gives a problem text instead of an error
+    try:
+        data = load_progress(name)  # None when the learner has no file yet
+    except (OSError, ValueError) as e:  # an unreadable file, or invalid JSON (JSONDecodeError is a ValueError)
+        return None, f"the progress file could not be read ({type(e).__name__})"
+    if data is None: return None, None  # a new learner is not a problem
+    if not isinstance(data, dict) or not isinstance(data.get('lessons'), list):  # valid JSON, but not our file shape
+        return None, 'the progress file has an unexpected shape'
+    return data, None  # a usable file
+
+def recall_last_lesson(name):  # what the tutor can say about the learner's last saved lesson
+    data, problem = read_progress_safe(name)
+    if problem: return {'found': False, 'problem': problem, 'message': ''}  # a damaged file: no recall, the lesson goes on
+    lessons = [l for l in (data or {}).get('lessons', []) if isinstance(l, dict) and l.get('topic')]  # only entries that have a topic
+    if not lessons: return {'found': False, 'problem': None, 'message': ''}  # a new learner, or an empty file
+    last = lessons[-1]  # the newest lesson is the last one in the list
+    st_ = last['state'] if isinstance(last.get('state'), dict) else {}  # the saved State (empty when missing)
+    day = str(last.get('saved_at', ''))[:10]  # the date only
+    weak = st_.get('weak_concepts') or []  # concepts that were still weak
+    score = st_.get('summative_score')  # the final test score, or None
+    if last.get('status') == 'mastered':  # the learner passed the final test
+        pct = f" with {round(score * 100)}%" if isinstance(score, (int, float)) else ''
+        text = f"Last time ({day}) you studied {last['topic']} and passed the final test{pct}."
+    elif last.get('status') == 'needs_support':  # the learner needed more help
+        todo = f" Concepts to review: {', '.join(weak)}." if weak else ''
+        text = f"Last time ({day}) you studied {last['topic']} and it needed more support.{todo}"
+    else:  # the lesson was not finished
+        text = f"Last time ({day}) you started {last['topic']} but did not finish."
+    return {'found': True, 'problem': None, 'message': text, 'topic': last['topic'], 'status': last.get('status'), 'weak_concepts': weak, 'lessons_done': len(lessons)}
+
+def due_revisions(name, today=None):  # the lessons that have review items due; one entry per lesson
+    data, problem = read_progress_safe(name)
+    if problem or not data: return [], problem  # no file or a damaged file: nothing is due, the lesson goes on
+    limit = today or date.today()  # the day we compare with
+    found = []  # one entry per lesson with due items
+    for i, lesson in enumerate(data['lessons']):  # every saved lesson, i is its place in the file
+        if not isinstance(lesson, dict) or lesson.get('status') != 'mastered': continue  # only mastered lessons have review items
+        items = lesson.get('revision')  # the review items of this lesson
+        rows = []  # the items that are due
+        for item in (items if isinstance(items, list) else []):  # a wrong shape is skipped, not an error
+            if not isinstance(item, dict) or item.get('done'): continue  # skip odd entries and finished reviews
+            try: day = date.fromisoformat(str(item.get('due')))  # the due date as a real date
+            except ValueError: continue  # an unreadable date is never due
+            if day <= limit: rows.append(item)  # date reached and not done
+        if rows: found.append({'lesson_index': i, 'topic': lesson.get('topic', ''), 'after_days': [r.get('after_days') for r in rows], 'concepts': sorted({c for r in rows for c in (r.get('concepts') or [])})})
+    return found, None
+
+def pick_revision_questions(name, entry):  # the saved multiple-choice questions for one due lesson: one per concept
+    data, problem = read_progress_safe(name)
+    if problem or not data: return []  # nothing to pick from
+    try: lesson = data['lessons'][entry['lesson_index']]  # the lesson the entry points to
+    except (IndexError, KeyError, TypeError): return []  # the file changed since: no questions
+    state = lesson.get('state') if isinstance(lesson, dict) and isinstance(lesson.get('state'), dict) else {}  # the saved State (empty when missing)
+    chosen, seen = [], set()  # the questions and the concepts already covered
+    for q in state.get('questions') or []:  # the saved final-test questions
+        usable = isinstance(q, dict) and q.get('type') == 'mcq' and isinstance(q.get('options'), list) and q.get('answer_key') in q['options'] and q.get('concept') in entry['concepts'] and q['concept'] not in seen  # mcq only, key is one of the options, concept is due, one question per concept
+        if usable: chosen.append(q); seen.add(q['concept'])
+    return chosen  # may be empty
+
+def grade_revision(questions, answers):  # grades the quiz in code; answers is {question id: text}; a missing or empty answer is wrong
+    results = []
+    for q in questions:
+        given = str(answers.get(q['id'], ''))  # missing answer becomes empty
+        try: ok = bool(grade_by_code(q, given))  # the app's own code grader
+        except IndexError: ok = False  # a letter with no option behind it is wrong
+        results.append({'id': q['id'], 'concept': q['concept'], 'correct': ok})
+    correct = sum(r['correct'] for r in results)  # how many were right
+    weak = list(dict.fromkeys(r['concept'] for r in results if not r['correct']))  # concepts to review again, no repeats, in order
+    return {'results': results, 'correct': correct, 'total': len(results), 'score': correct / len(results) if results else 0.0, 'weak_concepts': weak}
+
+def mark_revision_done(name, entry):  # marks the due items of one lesson as done, with the same temporary-file swap as write_progress
+    data, problem = read_progress_safe(name)
+    if problem or not data: print(f"⚠️ revision not marked done: {problem or 'no progress file'}", flush=True); return False  # never touch a damaged file
+    path = learner_file(name)  # the file to write
+    try:
+        for item in data['lessons'][entry['lesson_index']]['revision']:  # the review items of that lesson
+            if isinstance(item, dict) and item.get('after_days') in entry['after_days']: item['done'] = True  # only the items that were quizzed
+        with open(path + '.tmp', 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=2, default=plain)  # write to a temporary file first
+        os.replace(path + '.tmp', path)  # then swap it in
+    except (OSError, TypeError, ValueError, KeyError, IndexError) as e:  # anything that goes wrong leaves the old file as it was
+        if os.path.exists(path + '.tmp'): os.remove(path + '.tmp')  # remove the half-written temporary file
+        print(f"⚠️ revision not marked done ({type(e).__name__})", flush=True); return False
+    return True
+
+def revision_quiz_node(state):  # asks the saved questions of the oldest due lesson, grades them in code and marks the items done
+    update = {'last_tool': 'revision_quiz', 'step_count': state['step_count'] + 1}  # what this node always changes
+    name = state['learner_name']  # learners without a name share one file, so they get no review quiz
+    due, problem = due_revisions(name) if name else ([], None)  # 0 calls: reads the progress file
+    if problem: print(f"⚠️ no review quiz this time: {problem}", flush=True)  # a damaged file is reported, the lesson goes on
+    if not due: return update  # nothing to ask
+    entry = due[0]  # the oldest due lesson; any other due lessons stay due for next time
+    qs = pick_revision_questions(name, entry)  # its saved multiple-choice questions
+    if not qs:  # nothing can be asked for this lesson, now or later
+        mark_revision_done(name, entry)  # so it does not come back at every start
+        print(f"🔁 revision_quiz | skipped: no saved multiple-choice question for {entry['topic']}", flush=True)
+        update['feedback'] = f"Your review of {entry['topic']} was due, but it has no saved multiple-choice questions, so it was skipped."
+        return update
+    answers = {}  # question id -> what the learner typed
+    for n, q in enumerate(qs, start=1):  # one question at a time; the node re-runs from the top at every resume, which is safe because nothing is written before the last answer
+        item = {'n': n, 'total': len(qs), 'id': q['id'], 'type': q['type'], 'question': q['question'], 'options': q['options'], 'hint': '', 'phase': 'revision', 'topic': entry['topic']}  # never the answer key
+        answers[q['id']] = str(interrupt(item)).strip()  # the graph stops here; there are no hints in a review
+    g = grade_revision(qs, answers)  # code grading, 0 calls
+    mark_revision_done(name, entry)  # only after the last answer, so quitting halfway leaves the items due
+    weak = ', '.join(g['weak_concepts'])  # the missed concepts as text
+    print(f"🔁 revision_quiz | {entry['topic']} | {g['correct']} of {g['total']} correct | weak concepts: {weak or 'none'}", flush=True)
+    update['feedback'] = f"🔁 Review quiz on {entry['topic']}: {g['correct']} of {g['total']} correct." + (f" Worth another look: {weak}." if weak else ' All correct.')  # the result for the learner
+    same_topic = ' '.join(str(entry['topic']).lower().split()) == ' '.join(str(state['topic']).lower().split())  # the quiz is about the topic of this new lesson (case and spaces ignored)
+    if same_topic:  # a review of another topic says nothing about this one
+        update['pre_check_score'] = g['score']  # the router's skip rule reads this: 0.8 or more skips the teaching after the activation step
+        if g['score'] >= state['mastery_threshold']: update['feedback'] += ' You know this topic well, so after the next question you go straight to the final test.'
+        update['used_question_ids'] = list(dict.fromkeys(list(state['used_question_ids']) + [q['id'] for q in qs]))  # the quizzed questions count as asked, so the question writers skip them
+        R()['asked'].update({q['id']: q['question'] for q in qs})  # and the writers also see their texts (the app's ASKED_TEXT)
+        print(f"🔁 revision_quiz | pre-check score set to {g['score']:.2f} for this lesson | {len(qs)} quizzed questions marked as asked", flush=True)
+    return update
+
+def start_route(state):  # the router for START (plain code): the review quiz first when something is due, else the normal first step
+    if state['last_tool'] == 'start' and state['step_count'] <= MAX_STEPS and state['learner_name']:  # a fresh start of a named learner
+        due, _ = due_revisions(state['learner_name'])  # 0 calls
+        if due: return 'revision_quiz'  # something is due
+    return route_next(state)  # otherwise exactly the old behaviour
+
+def is_returning_learner(name):  # plain code (0 calls): a named learner whose progress file holds at least one mastered lesson
+    if not name: return False  # learners without a name share one file, so nobody is "returning"
+    data, problem = read_progress_safe(name)
+    if problem or not data: return False  # a missing or damaged file: the normal lesson
+    return any(isinstance(l, dict) and l.get('status') == 'mastered' for l in data['lessons'])  # at least one passed lesson
+
+def after_retrieve(state):  # where to go after retrieve_content (no LLM): quick mode skips the hook for returning learners
+    route = route_next(state)  # the normal answer, including the step cap
+    if route == 'hook_with_problem' and is_returning_learner(state['learner_name']):  # a returning learner does not need the hook problem
+        print('⚡ quick mode | returning learner: the hook is skipped', flush=True)
+        return 'state_objective'  # straight to the objectives (written without a hook)
+    return route  # everyone else: exactly the old route
+
+CACHE_DIR = 'cache'  # a folder next to app.py; on Streamlit Cloud it is NOT durable (lost when the app restarts)
+
+def cache_path(): return os.path.join(CACHE_DIR, 'lesson_cache.json')  # the one cache file
+
+def cache_load():  # reads the whole cache; a missing, empty or damaged file is just an empty cache, because a cache can always be rebuilt
+    try:
+        with open(cache_path(), encoding='utf-8') as f: data = json.load(f)  # utf-8 on purpose, as for the progress files
+    except (OSError, ValueError): return {}  # no file, or invalid JSON
+    return data if isinstance(data, dict) else {}  # a wrong shape is also an empty cache
+
+def cache_get(kind, key):  # one stored entry of kind 'lessons' or 'questions', or None
+    part = cache_load().get(kind)  # that part of the cache
+    entry = part.get(key) if isinstance(part, dict) else None  # the entry for this key
+    return entry if isinstance(entry, dict) else None  # only a dictionary counts
+
+def cache_put(kind, key, entry):  # stores one entry with the same temporary-file swap as save_progress; a failure never stops a lesson
+    data = cache_load()  # what is stored now
+    if not isinstance(data.get(kind), dict): data[kind] = {}  # make the part when it is missing
+    data[kind][key] = entry  # add the entry
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)  # make the folder when it is missing
+        with open(cache_path() + '.tmp', 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=2, default=plain)  # write to a temporary file first
+        os.replace(cache_path() + '.tmp', cache_path())  # then swap it in
+    except (OSError, TypeError, ValueError) as e:  # anything that goes wrong leaves the old cache as it was
+        print(f"⚠️ cache not saved ({type(e).__name__}); the lesson goes on", flush=True)  # say it openly
+        if os.path.exists(cache_path() + '.tmp'): os.remove(cache_path() + '.tmp')  # remove the half-written temporary file
+
+def cache_key(state):  # the same topic, level, source text and objectives give the same key; None when something is missing
+    if not state['content_chunks'] or not state['objective']: return None  # nothing to key on, so nothing is cached
+    text = '\n'.join(str(c.get('text', '')) for c in state['content_chunks'])  # the real source text, so a changed document is a different key
+    raw = json.dumps([' '.join(state['topic'].lower().split()), state['learner_level'], text, state['objective']], ensure_ascii=False)  # everything the lesson and the questions depend on
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]  # a short key
+
+def seen_this_topic(state):  # True when this learner already has questions of this topic: then the questions must be fresh
+    if state['used_question_ids']: return True  # some questions were already asked in this lesson
+    if not state['learner_name']: return False  # no name, no file to look in
+    data, _ = read_progress_safe(state['learner_name'])  # the progress file (a damaged one is treated as empty)
+    topic = ' '.join(state['topic'].lower().split())  # the topic as a plain comparison text
+    return any(isinstance(l, dict) and ' '.join(str(l.get('topic', '')).lower().split()) == topic for l in (data or {}).get('lessons', []))  # a saved lesson of the same topic
+
+def good_questions(qs):  # a cached round is used only when it still has the shape of a real first round
+    need = {'id', 'question', 'answer_key', 'type', 'options', 'concept', 'difficulty', 'source_chunk_id'}  # the fields every question has
+    return isinstance(qs, list) and len(qs) == 5 and all(isinstance(q, dict) and need <= set(q) for q in qs)  # exactly 5 complete questions
+
+def cached_lesson(node):  # wraps demonstrate_node: only the FIRST teach is cached, never a re-teach
+    def wrapped(state):
+        first = not state['techniques_tried'] and not state['weak_concepts'] and not state['wrong_answers'] and state['attempts'] == 0  # a first teach, not a re-teach
+        key = cache_key(state) if first else None  # re-teaches never use the cache
+        hit = cache_get('lessons', key) if key else None  # a stored lesson
+        if hit and isinstance(hit.get('lesson_text'), str) and hit['lesson_text'].strip() and isinstance(hit.get('technique'), str):  # a usable entry
+            print(f"💾 cache hit | lesson for {state['topic']} ({state['learner_level']}), no model call", flush=True)  # one line for the logs
+            return {'lesson_text': hit['lesson_text'], 'techniques_tried': state['techniques_tried'] + [hit['technique']], 'last_tool': 'demonstrate', 'step_count': state['step_count'] + 1}  # the same fields demonstrate_node returns
+        update = node(state)  # the real node
+        if key and update.get('lesson_text', '').strip():  # a first teach with a real result (a bad old entry is overwritten here)
+            cache_put('lessons', key, {'lesson_text': update['lesson_text'], 'technique': update['techniques_tried'][-1], 'topic': state['topic'], 'level': state['learner_level']})  # keep it for the next learner
+            print(f"💾 cache | lesson for {state['topic']} stored", flush=True)  # one line for the logs
+        return update  # only what changed
+    wrapped.__name__ = node.__name__  # keep the node's name for graph drawings and logs
+    return wrapped  # the wrapped node
+
+def cached_questions(node):  # wraps generate_questions_node: only the FIRST round of a learner who has not seen the topic is cached
+    def wrapped(state):
+        first = state['attempts'] == 0 and not state['weak_concepts'] and not seen_this_topic(state)  # first round, fresh learner
+        key = cache_key(state) if first else None  # later rounds, the final test and returning learners never use the cache
+        hit = cache_get('questions', key) if key else None  # a stored round
+        if hit and good_questions(hit.get('questions')):  # a usable entry
+            qs = hit['questions']  # the stored questions, with their own ids
+            R()['asked'].update({q['id']: q['question'] for q in qs})  # the writers of later rounds and of the final test must still know what was asked
+            print(f"💾 cache hit | {len(qs)} practice questions for {state['topic']}, no model call", flush=True)  # one line for the logs
+            return {'questions': qs, 'last_tool': 'generate_questions', 'step_count': state['step_count'] + 1}  # the same fields generate_questions_node returns
+        update = node(state)  # the real node
+        if key and good_questions(update.get('questions')):  # a full first round, never an empty or partial one (a bad old entry is overwritten here)
+            cache_put('questions', key, {'questions': update['questions'], 'topic': state['topic'], 'level': state['learner_level']})  # keep it for the next learner
+            print(f"💾 cache | {len(update['questions'])} practice questions for {state['topic']} stored", flush=True)  # one line for the logs
+        return update  # only what changed
+    wrapped.__name__ = node.__name__  # keep the node's name for graph drawings and logs
+    return wrapped  # the wrapped node
 
 def after_questions(state):
     route = route_next(state)
@@ -1032,18 +1420,21 @@ def with_counters(node):  # adds the node's LLM calls and tokens to the State
     wrapped.__name__ = node.__name__
     return wrapped
 
-def build_graph():
+def build_builder():  # the full lesson graph as a builder, so a check can compile a copy that stops before the LLM nodes
     b = StateGraph(State)
     for name, fn in [('retrieve_content', retrieve_node), ('hook_with_problem', hook_node), ('state_objective', objective_node),
-                     ('activate_prior_knowledge', activation_node), ('demonstrate', demonstrate_node),
-                     ('generate_questions', generate_questions_node), ('practice_round', practice_node),
+                     ('activate_prior_knowledge', activation_node), ('demonstrate', cached_lesson(demonstrate_node)),
+                     ('generate_questions', cached_questions(generate_questions_node)), ('practice_round', practice_node),
                      ('grade_and_feedback', grade_node), ('needs_support', needs_support_node),
-                     ('summative_test', summative_stub_node), ('save_progress', save_node)]:
+                     ('summative_test', summative_test_node), ('summative_exam', summative_exam_node),
+                     ('transfer_task', transfer_task_node), ('schedule_revision', schedule_revision_node),
+                     ('save_progress', save_node), ('revision_quiz', revision_quiz_node)]:
         b.add_node(name, with_counters(fn))
     def link(source, router, *targets):  # save_progress is always a target: the step cap can send any node there
         b.add_conditional_edges(source, router, {t: t for t in targets})
-    link(START, route_next, 'retrieve_content')
-    link('retrieve_content', route_next, 'hook_with_problem', 'save_progress')
+    link(START, start_route, 'revision_quiz', 'retrieve_content', 'save_progress')  # the review quiz first when something is due, else the old first step
+    link('revision_quiz', route_next, 'retrieve_content', 'save_progress')  # after the review quiz the normal lesson starts
+    link('retrieve_content', after_retrieve, 'hook_with_problem', 'state_objective', 'save_progress')  # quick mode: a returning learner skips the hook
     link('hook_with_problem', route_next, 'state_objective', 'save_progress')
     link('state_objective', route_next, 'activate_prior_knowledge', 'save_progress')
     link('activate_prior_knowledge', route_next, 'demonstrate', 'summative_test', 'save_progress')
@@ -1051,10 +1442,16 @@ def build_graph():
     link('generate_questions', after_questions, 'practice_round', 'needs_support', 'save_progress')
     link('practice_round', route_next, 'grade_and_feedback', 'save_progress')
     link('grade_and_feedback', route_next, 'summative_test', 'demonstrate', 'needs_support', 'save_progress')
+    link('summative_test', after_summative_questions, 'summative_exam', 'save_progress')  # the final test was written: ask it, or save when none could be written
+    link('summative_exam', route_next, 'transfer_task', 'demonstrate', 'needs_support', 'save_progress')  # pass, re-teach for the one retake, support, or the step cap
     link('needs_support', route_next, 'save_progress')
-    b.add_edge('summative_test', END)
+    link('transfer_task', route_next, 'schedule_revision', 'save_progress')  # the transfer task, then the review dates
+    link('schedule_revision', route_next, 'save_progress')
     b.add_edge('save_progress', END)
-    return b.compile(checkpointer=MemorySaver(), interrupt_after=['hook_with_problem', 'activate_prior_knowledge'])
+    return b
+
+def build_graph():
+    return build_builder().compile(checkpointer=MemorySaver(), interrupt_after=['hook_with_problem', 'activate_prior_knowledge'])
 
 # ----------------------------------------------------------------------------
 # Streamlit UI
@@ -1193,7 +1590,13 @@ def setup_view():
 
 # ---- lesson ----------------------------------------------------------------
 def question_view(p, vals):
-    st.progress((p['n'] - 1) / p['total'], text=f"Question {p['n']} of {p['total']}  |  round {vals['attempts'] + 1}")
+    final = p.get('phase') == 'summative'  # the final test has no hints
+    review = p.get('phase') == 'revision'  # the review quiz has no hints either
+    nohint = final or review
+    label = 'Final test' if final else 'Review quiz' if review else f"round {vals['attempts'] + 1}"
+    st.progress((p['n'] - 1) / p['total'], text=f"Question {p['n']} of {p['total']}  |  {label}")
+    if final: st.caption(f"🏁 Final test: no hints. You need {vals['mastery_threshold']:.0%} to pass.")
+    if review: st.caption('🔁 Review quiz: no hints.')
     st.markdown(f"**{p['question']}**  \n*({p['type']})*")
     with st.form(f"form_{p['id']}"):
         if p['type'] == 'mcq':
@@ -1203,20 +1606,26 @@ def question_view(p, vals):
         else:
             reply = st.text_area('Your answer', key=f"ans_{p['id']}")
         if p['hint']: st.info(p['hint'])
-        c1, c2 = st.columns(2)
-        send = c1.form_submit_button('Submit answer', type='primary')
-        hint = c2.form_submit_button('💡 Hint')
+        if nohint:  # no hint button in the final test or the review quiz
+            send, hint = st.form_submit_button('Submit answer', type='primary'), False
+        else:
+            c1, c2 = st.columns(2)
+            send = c1.form_submit_button('Submit answer', type='primary')
+            hint = c2.form_submit_button('💡 Hint')
     if send and p['type'] == 'mcq' and not reply:
-        st.warning('Pick an option first, or press Hint.')
+        st.warning('Pick an option first' + ('.' if nohint else ', or press Hint.'))
     elif send: advance(Command(resume=reply))
     elif hint: advance(Command(resume='hint'))
 
 def finish_view(vals):
     if vals['status'] == 'needs_support':
         st.warning(vals['feedback'])
-    else:  # the final test is a stub in the notebook, so passing practice ends the lesson
-        st.success('🎉 You passed the practice rounds for this topic.')
-        st.caption('The final summative test is not built yet (Step 10), so the lesson ends here.')
+    elif vals['status'] == 'mastered':  # the final test was passed: the pass message and the transfer task are in feedback
+        st.success(vals['feedback'])
+        st.caption('📅 Review dates (after 1, 3 and 7 days): ' + ', '.join(p['due'] for p in revision_schedule()))
+    else:  # in_progress at the end: no final test could be written, the progress was saved without it
+        st.info(vals['feedback'] or 'The lesson ended.')
+    if vals['summative_score'] is not None: st.write(f"Final test: {vals['summative_score']:.0%}")
     st.write('Scores per round:', ', '.join(f"{s:.0%}" for s in vals['scores']) or 'none')
     if st.button('Start a new lesson', type='primary'): reset_all(); st.rerun()
 
@@ -1235,20 +1644,28 @@ def lesson_view():
     st.header(f"📚 {vals['topic']}")
     if vals['objective']:
         st.markdown('**You will be able to:**\n' + '\n'.join(f"- {o[0].lower() + o[1:]}" for o in vals['objective']))
-    if ss.payload:  # a practice question is waiting
-        if vals['lesson_text']:
-            with st.expander('📘 Lesson', expanded=ss.payload['n'] == 1):
-                st.write(vals['lesson_text'])
-        if vals['attempts'] > 0:
-            st.info(f"Round {vals['attempts']} score: {vals['scores'][-1]:.0%}. {vals['feedback']}")
+    if ss.payload:  # a practice or final-test question is waiting
+        final = ss.payload.get('phase') == 'summative'
+        if ss.payload.get('phase') == 'revision':  # a review of an earlier lesson, before the new lesson starts
+            if ss.payload['n'] == 1: st.info(f"🔁 Review time: a short quiz on your earlier lesson, {ss.payload['topic']}. Then your new lesson starts.")
+        else:
+            if vals['lesson_text']:
+                with st.expander('📘 Lesson', expanded=(not final) and ss.payload['n'] == 1):
+                    st.write(vals['lesson_text'])
+            if final:
+                if ss.payload['n'] == 1 and vals['scores']: st.success(f"Practice passed with {vals['scores'][-1]:.0%}. Now the final test.")
+            elif vals['attempts'] > 0:
+                st.info(f"Round {vals['attempts']} score: {vals['scores'][-1]:.0%}. {vals['feedback']}")
         question_view(ss.payload, vals)
     elif snap.next and last == 'hook_with_problem':
+        if vals['feedback']: st.info(vals['feedback'])  # before practice, feedback only holds the review quiz result
         st.markdown(f"🎣 **{vals['problem']}**")
         reply = st.text_area('Your answer to the problem')
         if st.button('Continue', type='primary'):
             ss.graph.update_state(ss.cfg, {'learner_reply': reply}, as_node='hook_with_problem')
             advance(None)
     elif snap.next and last == 'activate_prior_knowledge':
+        if vals['feedback']: st.info(vals['feedback'])  # before practice, feedback only holds the review quiz result (shown here in quick mode, where there is no hook screen)
         st.markdown(f"🧠 **{vals['activation_question']}**")
         reply = st.text_area('Your answer')
         if st.button('Continue', type='primary'):
@@ -1270,6 +1687,7 @@ def lesson_view():
     st.sidebar.metric('LLM calls', vals['llm_calls'])
     st.sidebar.metric('Tokens used', vals['tokens_used'])
     st.sidebar.write('Scores:', ', '.join(f"{s:.0%}" for s in vals['scores']) or '-')
+    st.sidebar.write('Final test:', f"{vals['summative_score']:.0%}" if vals['summative_score'] is not None else '-')
     st.sidebar.write('Level:', vals['learner_level'])
 
 def main():
